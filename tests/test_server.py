@@ -2052,10 +2052,14 @@ def test_abandoned_inline_cleanup_continues_after_saver_delete_failure(tmp_path,
 
     monkeypatch.setattr(server_module.AsyncSqliteSaver, "adelete_thread", fail_first_delete)
 
+    def ask_node(state):
+        answer = ask_user(FormRequest("Name?", NAME_FORM))
+        return {"name": str(answer.accepted)}
+
     def deploy(clock: Clock, name: str) -> ExtensionServer:
         server = ExtensionServer("s", keys=KEYS, data_dir=tmp_path / "d", public_url=BASE, clock=clock)
         builder = StateGraph(GState)
-        builder.add_node("n", lambda state: {"name": "unused"})
+        builder.add_node("n", ask_node)
         builder.add_edge(START, "n")
         builder.add_edge("n", END)
         server.graph_tool(name, builder, description="d", input_schema={"type": "object"}, task=False)
