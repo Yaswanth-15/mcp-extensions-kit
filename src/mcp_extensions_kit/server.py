@@ -930,11 +930,15 @@ class ExtensionServer:
             ):
                 continue
             runner = self._runners.get(graph)
-            if runner is not None:
-                await runner.delete(run_id)
-            else:
-                # The tool was renamed or removed, so no runner uses this thread any more.
-                await saver.adelete_thread(thread)
+            try:
+                if runner is not None:
+                    await runner.delete(run_id)
+                else:
+                    # The tool was renamed or removed, so no runner uses this thread any more.
+                    await saver.adelete_thread(thread)
+            except Exception as exc:
+                # One damaged checkpoint must not prevent other abandoned runs being cleaned.
+                logger.warning("could not delete an abandoned inline run (%s)", type(exc).__name__)
 
     # ---
 
