@@ -1997,6 +1997,90 @@ def test_abandoned_inline_runs_are_cleaned_up_after_a_restart(tmp_path):
     anyio.run(main)
 
 
+def _abandoned_inline_thread_ids(tmp_path: Path, data: str = "data") -> set[str]:
+    db = tmp_path / data / "checkpoints.db"
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        return {row[0] for row in conn.execute("select distinct thread_id from checkpoints")}
+
+
+def test_abandoned_inline_cleanup_continues_after_runner_delete_failure(tmp_path, monkeypatch, caplog):
+    watch_logs(caplog)
+    from mcp_extensions_kit.graph import GraphRunner
+
+    real_delete = GraphRunner.delete
+    attempted = []
+
+    async def fail_first_delete(self, run_id):
+        attempted.append(run_id)
+        if len(attempted) == 1:
+            raise sqlite3.OperationalError(SECRET)
+        await real_delete(self, run_id)
+
+    monkeypatch.setattr(GraphRunner, "delete", fail_first_delete)
+
+    async def main():
+        clock = Clock()
+        server, fx = build(tmp_path, clock=clock)
+        async with serving(server) as rpc:
+            for _ in range(3):
+                assert (await rpc.ok("plan_inline", {"topic": "x"}))["resultType"] == "input_required"
+        thread_ids = _abandoned_inline_thread_ids(tmp_path)
+        assert len(thread_ids) == 3
+
+        clock.now += server_module._INLINE_RUN_TTL + server_module._TOKEN_GRACE + 10
+        server2, _ = build(tmp_path, clock=clock, fx=fx)
+        async with serving(server2):
+            assert len(attempted) == 3
+            assert checkpoint_rows(tmp_path) == 1
+
+    anyio.run(main)
+    assert "OperationalError" in caplog.text
+    assert SECRET not in caplog.text
+    assert all(thread_id not in caplog.text for thread_id in thread_ids)
+
+
+def test_abandoned_inline_cleanup_continues_after_saver_delete_failure(tmp_path, monkeypatch, caplog):
+    watch_logs(caplog)
+    real_delete = server_module.AsyncSqliteSaver.adelete_thread
+    attempted = []
+
+    async def fail_first_delete(self, thread_id):
+        attempted.append(thread_id)
+        if len(attempted) == 1:
+            raise sqlite3.OperationalError(SECRET)
+        await real_delete(self, thread_id)
+
+    monkeypatch.setattr(server_module.AsyncSqliteSaver, "adelete_thread", fail_first_delete)
+
+    def deploy(clock: Clock, name: str) -> ExtensionServer:
+        server = ExtensionServer("s", keys=KEYS, data_dir=tmp_path / "d", public_url=BASE, clock=clock)
+        builder = StateGraph(GState)
+        builder.add_node("n", lambda state: {"name": "unused"})
+        builder.add_edge(START, "n")
+        builder.add_edge("n", END)
+        server.graph_tool(name, builder, description="d", input_schema={"type": "object"}, task=False)
+        return server
+
+    async def main():
+        clock = Clock()
+        async with serving(deploy(clock, "ask")) as rpc:
+            # Keep each inline graph run paused so its checkpoints remain until cleanup.
+            for _ in range(3):
+                assert (await rpc.ok("ask", {"topic": "x"}))["resultType"] == "input_required"
+        thread_ids = _abandoned_inline_thread_ids(tmp_path, "d")
+        assert len(thread_ids) == 3
+
+        clock.now += server_module._INLINE_RUN_TTL + server_module._TOKEN_GRACE + 10
+        async with serving(deploy(clock, "ask_v2")):
+            assert len(attempted) == 3
+            assert checkpoint_rows(tmp_path, "d") == 1
+
+    anyio.run(main)
+    assert "OperationalError" in caplog.text
+    assert SECRET not in caplog.text
+    assert all(thread_id not in caplog.text for thread_id in thread_ids)
+
+
 def test_abandoned_inline_runs_are_cleaned_up_after_the_tool_is_renamed(tmp_path):
     def ask_node(state):
         answer = ask_user(FormRequest("Name?", NAME_FORM))
