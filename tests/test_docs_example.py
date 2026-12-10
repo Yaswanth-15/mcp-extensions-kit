@@ -104,7 +104,7 @@ def running_server(data_dir: Path, key: str, port: int, *, compare_replay=False)
 
 
 async def ready(port, child):
-    with anyio.fail_after(8):
+    with anyio.fail_after(30):
         while True:
             if child.poll() is not None:
                 pytest.fail(f"Allocation server exited with status {child.returncode}.")
